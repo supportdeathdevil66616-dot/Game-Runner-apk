@@ -1,3 +1,4 @@
+import { Capacitor } from '@capacitor/core';
 import * as esbuild from 'esbuild-wasm';
 import { getMimeType, normalizeArchivePath } from './mimeTypes';
 import type { ProjectAnalysis } from './projectAnalyzer';
@@ -22,16 +23,40 @@ let esbuildInitPromise: Promise<void> | null = null;
 
 async function ensureEsbuildReady(): Promise<void> {
   if (!esbuildInitPromise) {
-    esbuildInitPromise = esbuild
-      .initialize({
-        wasmURL: '/vendor/esbuild.wasm',
-        worker: true,
-      })
-      .catch((err) => {
-        // Reset if initialization failed so subsequent attempts can retry
-        esbuildInitPromise = null;
-        throw err;
-      });
+    esbuildInitPromise = (async () => {
+      const wasmAbsUrl = new URL('/vendor/esbuild.wasm', window.location.origin).href;
+      if (Capacitor.isNativePlatform()) {
+        const res = await fetch(wasmAbsUrl);
+        if (!res.ok) {
+          throw new Error('Falha ao carregar compilador WebAssembly local.');
+        }
+        const bytes = await res.arrayBuffer();
+        const wasmModule = await WebAssembly.compile(bytes);
+        await esbuild.initialize({
+          wasmModule,
+          worker: false,
+        });
+        return;
+      }
+
+      try {
+        await esbuild.initialize({
+          wasmURL: wasmAbsUrl,
+          worker: true,
+        });
+      } catch {
+        const res = await fetch(wasmAbsUrl);
+        const bytes = await res.arrayBuffer();
+        const wasmModule = await WebAssembly.compile(bytes);
+        await esbuild.initialize({
+          wasmModule,
+          worker: false,
+        });
+      }
+    })().catch((err) => {
+      esbuildInitPromise = null;
+      throw err;
+    });
   }
   await esbuildInitPromise;
 }

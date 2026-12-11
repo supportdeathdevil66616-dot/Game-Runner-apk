@@ -2,15 +2,18 @@ package com.gamerunner.app;
 
 import android.os.Build;
 import android.os.Bundle;
-import android.view.View;
 import android.view.WindowManager;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import com.getcapacitor.BridgeActivity;
+import com.getcapacitor.BridgeWebViewClient;
 
 public class MainActivity extends BridgeActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        registerPlugin(GameFilesPlugin.class);
         super.onCreate(savedInstanceState);
 
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -20,6 +23,20 @@ public class MainActivity extends BridgeActivity {
                 WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
             getWindow().setAttributes(lp);
         }
+
+        if (this.bridge != null) {
+            this.bridge.setWebViewClient(new BridgeWebViewClient(this.bridge) {
+                @Override
+                public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                    WebResourceResponse nativeGameResponse =
+                        LocalGameAssetHandler.tryIntercept(getApplicationContext(), request);
+                    if (nativeGameResponse != null) {
+                        return nativeGameResponse;
+                    }
+                    return super.shouldInterceptRequest(view, request);
+                }
+            });
+        }
     }
 
     @Override
@@ -27,8 +44,6 @@ public class MainActivity extends BridgeActivity {
         super.onStart();
         if (this.bridge != null && this.bridge.getWebView() != null) {
             WebView webView = this.bridge.getWebView();
-            webView.setLayerType(View.LAYER_TYPE_HARDWARE, null);
-
             WebSettings settings = webView.getSettings();
             settings.setJavaScriptEnabled(true);
             settings.setDomStorageEnabled(true);

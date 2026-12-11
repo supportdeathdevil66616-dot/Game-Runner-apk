@@ -1,6 +1,8 @@
+import { Capacitor } from '@capacitor/core';
 import { getMimeType, normalizeArchivePath } from './mimeTypes';
 import type { OrientationHint, ProjectKind } from './projectAnalyzer';
 import type { PreparedGame } from './projectBundler';
+import { getLastGameFromNativeDisk, saveGameToNativeDisk } from './nativeGameBridge';
 
 export const GAME_DB_NAME = 'GameRunnerDB';
 export const GAME_DB_VERSION = 1;
@@ -51,6 +53,9 @@ function toExactArrayBuffer(bytes: Uint8Array): ArrayBuffer {
 }
 
 export async function savePreparedGame(prepared: PreparedGame): Promise<StoredGameMeta> {
+  if (Capacitor.isNativePlatform()) {
+    return saveGameToNativeDisk(prepared);
+  }
   const db = await openGameDb();
   const gameId = `game-${Date.now()}`;
   let totalBytes = 0;
@@ -107,6 +112,9 @@ export async function savePreparedGame(prepared: PreparedGame): Promise<StoredGa
 }
 
 export async function getLastValidGame(): Promise<StoredGameMeta | null> {
+  if (Capacitor.isNativePlatform()) {
+    return getLastGameFromNativeDisk();
+  }
   if (typeof indexedDB === 'undefined') return null;
   const db = await openGameDb();
 

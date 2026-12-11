@@ -1,31 +1,39 @@
+import { Capacitor } from '@capacitor/core';
+
 export async function ensureLocalGameServerReady(): Promise<void> {
-  if (!('serviceWorker' in navigator)) {
-    throw new Error('Service Worker não suportado neste ambiente para servir arquivos locais.');
+  const isNative = Capacitor.isNativePlatform();
+
+  if (!isNative) {
+    if (!('serviceWorker' in navigator)) {
+      throw new Error('Service Worker não suportado neste ambiente para servir arquivos locais.');
+    }
+
+    const reg = await navigator.serviceWorker.ready;
+    if (reg.active && !navigator.serviceWorker.controller) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 1200);
+        navigator.serviceWorker.addEventListener(
+          'controllerchange',
+          () => {
+            clearTimeout(timer);
+            resolve();
+          },
+          { once: true },
+        );
+      });
+    }
   }
 
-  // Wait for active registration
-  const reg = await navigator.serviceWorker.ready;
-  if (reg.active && !navigator.serviceWorker.controller) {
-    // Wait briefly for clients.claim() or prompt claim
-    await new Promise<void>((resolve) => {
-      const timer = setTimeout(resolve, 1200);
-      navigator.serviceWorker.addEventListener(
-        'controllerchange',
-        () => {
-          clearTimeout(timer);
-          resolve();
-        },
-        { once: true },
-      );
-    });
-  }
-
-  // Verify local server responds to ping
+  // Verify local server responds with real JSON (not Capacitor SPA index.html fallback)
   for (let attempt = 0; attempt < 5; attempt++) {
     try {
       const res = await fetch('/__game__/ping', { cache: 'no-store' });
-      if (res.ok) {
-        return;
+      const contentType = res.headers.get('content-type') ?? '';
+      if (res.ok && contentType.includes('application/json')) {
+        const data = (await res.json()) as { ok?: boolean };
+        if (data?.ok === true) {
+          return;
+        }
       }
     } catch {
       // retry shortly
