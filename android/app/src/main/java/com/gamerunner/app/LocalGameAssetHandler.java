@@ -20,9 +20,52 @@ import java.util.regex.Pattern;
 public final class LocalGameAssetHandler {
 
     private static final String GAMES_DIR_NAME = "gamerunner_games";
+    private static final String META_FILENAME = "last_game.json";
     private static final Pattern REFERER_GAME_PATTERN = Pattern.compile("/__game__/([^/]+)/");
+    private static volatile String activeGameId = null;
 
     private LocalGameAssetHandler() {}
+
+    public static void setActiveGameId(String gameId) {
+        activeGameId = gameId != null && !gameId.isEmpty() ? sanitizeSegment(gameId) : null;
+    }
+
+    public static String resolveActiveGameId(Context context) {
+        if (activeGameId != null && !activeGameId.isEmpty()) {
+            return activeGameId;
+        }
+        try {
+            File metaFile = new File(getGamesRootDir(context), META_FILENAME);
+            if (!metaFile.exists() || !metaFile.isFile()) {
+                return null;
+            }
+            byte[] buf = new byte[(int) Math.min(metaFile.length(), 16384)];
+            try (FileInputStream fis = new FileInputStream(metaFile)) {
+                int n = fis.read(buf);
+                if (n > 0) {
+                    String json = new String(buf, 0, n, StandardCharsets.UTF_8);
+                    org.json.JSONObject obj = new org.json.JSONObject(json);
+                    String id = obj.optString("id", "");
+                    if (!id.isEmpty()) {
+                        activeGameId = sanitizeSegment(id);
+                        return activeGameId;
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+            // ignore
+        }
+        return null;
+    }
+
+    private static boolean existsInParentPublicAssets(Context context, String relPath) {
+        if (relPath == null || relPath.isEmpty()) return true;
+        try (InputStream is = context.getAssets().open("public/" + relPath)) {
+            return is != null;
+        } catch (IOException e) {
+            return false;
+        }
+    }
 
     public static File getGamesRootDir(Context context) {
         File dir = new File(context.getFilesDir(), GAMES_DIR_NAME);
@@ -52,6 +95,7 @@ public final class LocalGameAssetHandler {
             byte[] payload = "{\"ok\":true,\"mode\":\"native-android\"}".getBytes(StandardCharsets.UTF_8);
             Map<String, String> headers = new HashMap<>();
             headers.put("Cache-Control", "no-store");
+            headers.put("Access-Control-Allow-Origin", "*");
             return new WebResourceResponse(
                 "application/json",
                 "UTF-8",
@@ -72,26 +116,43 @@ public final class LocalGameAssetHandler {
             if (relPath.isEmpty()) {
                 relPath = "index.html";
             }
+            if (!gameId.isEmpty()) {
+                setActiveGameId(gameId);
+            }
             return serveGameFile(context, gameId, relPath, request, true);
         }
 
-        // Referer-aware fallback for root-relative fetches inside a running game iframe
-        if (!path.startsWith("/vendor/") && !path.equals("/sw.js") && !path.equals("/manifest.webmanifest")) {
-            Map<String, String> reqHeaders = request.getRequestHeaders();
-            if (reqHeaders != null) {
-                String referer = reqHeaders.get("Referer");
-                if (referer == null) {
-                    referer = reqHeaders.get("referer");
-                }
-                if (referer != null) {
-                    Matcher m = REFERER_GAME_PATTERN.matcher(referer);
-                    if (m.find()) {
-                        String gameId = sanitizeSegment(Uri.decode(m.group(1)));
-                        String relPath = sanitizeRelativePath(Uri.decode(path));
-                        if (!gameId.isEmpty() && !relPath.isEmpty()) {
-                            return serveGameFile(context, gameId, relPath, request, false);
+        // Referer-aware and activeGameId fallback for root-relative fetches inside a running game iframe
+        if (
+            !path.equals("/") &&
+            !path.equals("/index.html") &&
+            !path.startsWith("/vendor/") &&
+            !path.equals("/sw.js") &&
+            !path.equals("/manifest.webmanifest")
+        ) {
+            String relPath = sanitizeRelativePath(Uri.decode(path));
+            if (!relPath.isEmpty()) {
+                Map<String, String> reqHeaders = request.getRequestHeaders();
+                if (reqHeaders != null) {
+                    String referer = reqHeaders.get("Referer");
+                    if (referer == null) {
+                        referer = reqHeaders.get("referer");
+                    }
+                    if (referer != null) {
+                        Matcher m = REFERER_GAME_PATTERN.matcher(referer);
+                        if (m.find()) {
+                            String gameId = sanitizeSegment(Uri.decode(m.group(1)));
+                            if (!gameId.isEmpty()) {
+                                WebResourceResponse res = serveGameFile(context, gameId, relPath, request, false);
+                                if (res != null) return res;
+                            }
                         }
                     }
+                }
+
+                String currentGameId = resolveActiveGameId(context);
+                if (currentGameId != null && !existsInParentPublicAssets(context, relPath)) {
+                    return serveGameFile(context, currentGameId, relPath, request, false);
                 }
             }
         }
@@ -169,6 +230,7 @@ public final class LocalGameAssetHandler {
                     headers.put("Content-Range", "bytes " + start + "-" + end + "/" + totalLength);
                     headers.put("Content-Length", String.valueOf(sliceLength));
                     headers.put("Cache-Control", "no-store");
+                    headers.put("Access-Control-Allow-Origin", "*");
                     return new WebResourceResponse(mimeType, encoding, 206, "Partial Content", headers, bounded);
                 }
             } catch (Exception ignored) {
@@ -182,6 +244,7 @@ public final class LocalGameAssetHandler {
             headers.put("Accept-Ranges", "bytes");
             headers.put("Content-Length", String.valueOf(totalLength));
             headers.put("Cache-Control", "no-store");
+            headers.put("Access-Control-Allow-Origin", "*");
             return new WebResourceResponse(mimeType, encoding, 200, "OK", headers, fis);
         } catch (IOException e) {
             return return404IfMissing ? notFoundResponse("Read error") : null;

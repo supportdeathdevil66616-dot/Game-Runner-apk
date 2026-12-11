@@ -20,6 +20,7 @@ public class GameFilesPlugin extends Plugin {
 
     @PluginMethod
     public void clearGames(PluginCall call) {
+        LocalGameAssetHandler.setActiveGameId(null);
         File root = LocalGameAssetHandler.getGamesRootDir(getContext());
         deleteRecursively(root);
         root.mkdirs();
@@ -75,6 +76,15 @@ public class GameFilesPlugin extends Plugin {
             call.reject("Missing metadata");
             return;
         }
+        try {
+            JSObject parsed = new JSObject(metaJson);
+            String gameId = parsed.getString("id");
+            if (gameId != null && !gameId.isEmpty()) {
+                LocalGameAssetHandler.setActiveGameId(gameId);
+            }
+        } catch (Exception ignored) {
+            // ignore parse error here
+        }
         File root = LocalGameAssetHandler.getGamesRootDir(getContext());
         File metaFile = new File(root, META_FILENAME);
         try (FileOutputStream fos = new FileOutputStream(metaFile, false)) {
@@ -112,7 +122,11 @@ public class GameFilesPlugin extends Plugin {
                 return;
             }
             File entryFile = new File(new File(root, gameId), sanitizePath(entryPath));
-            result.put("metaJson", entryFile.exists() && entryFile.isFile() ? json : null);
+            boolean valid = entryFile.exists() && entryFile.isFile();
+            if (valid) {
+                LocalGameAssetHandler.setActiveGameId(gameId);
+            }
+            result.put("metaJson", valid ? json : null);
             call.resolve(result);
         } catch (Exception e) {
             result.put("metaJson", (String) null);

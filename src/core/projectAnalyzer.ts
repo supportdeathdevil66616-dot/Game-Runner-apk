@@ -75,17 +75,31 @@ function extractHtmlTitle(html: string): string | null {
   return cleaned.length > 0 ? cleaned : null;
 }
 
-function extractScriptSrcs(html: string): string[] {
-  const srcs: string[] = [];
-  const regex = /<script\b[^>]*\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))[^>]*>/gi;
-  let match: RegExpExecArray | null;
-  while ((match = regex.exec(html)) !== null) {
-    const src = (match[1] ?? match[2] ?? match[3] ?? '').trim();
-    if (src && !/^https?:\/\//i.test(src) && !src.startsWith('//')) {
-      srcs.push(src);
+interface ScriptTagInfo {
+  src: string;
+  isModule: boolean;
+}
+
+function extractScriptInfos(html: string): ScriptTagInfo[] {
+  const infos: ScriptTagInfo[] = [];
+  const tagRegex = /<script\b([^>]*)>/gi;
+  let tagMatch: RegExpExecArray | null;
+  while ((tagMatch = tagRegex.exec(html)) !== null) {
+    const attrs = tagMatch[1];
+    const srcMatch = attrs.match(/\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/i);
+    if (!srcMatch) continue;
+    const src = (srcMatch[1] ?? srcMatch[2] ?? srcMatch[3] ?? '').trim();
+    if (!src || /^https?:\/\//i.test(src) || src.startsWith('//')) {
+      continue;
     }
+    const isModule = /\btype\s*=\s*(?:"module"|'module'|module)\b/i.test(attrs);
+    infos.push({ src, isModule });
   }
-  return srcs;
+  return infos;
+}
+
+function extractScriptSrcs(html: string): string[] {
+  return extractScriptInfos(html).map((info) => info.src);
 }
 
 function hasInlineSourceModuleImports(html: string): boolean {
@@ -172,12 +186,15 @@ export function analyzeProjectFiles(
     ? pkg.name
     : sanitizeZipTitle(zipFileName);
 
-  // 1. Prefer prebuilt dist/index.html if present and already compiled
+  // 1. Prefer prebuilt dist/index.html if present, already compiled, and its scripts exist in dist/
   const distHtml = readText(files, 'dist/index.html');
   if (distHtml) {
     const distScripts = extractScriptSrcs(distHtml);
     const needsTsCompile = distScripts.some((s) => /\.(tsx?|jsx|mts)$/i.test(s));
-    if (!needsTsCompile) {
+    const normalizedDistScripts = distScripts.map((s) => normalizeArchivePath(`dist/${s}`));
+    const hasDistAssets =
+      normalizedDistScripts.length === 0 || normalizedDistScripts.some((s) => files.has(s));
+    if (!needsTsCompile && hasDistAssets) {
       const title = extractHtmlTitle(distHtml) ?? fallbackTitle;
       return {
         kind: 'prebuilt-dist',
@@ -185,7 +202,7 @@ export function analyzeProjectFiles(
         entryHtmlPath: 'dist/index.html',
         rootPrefix: 'dist/',
         orientation: detectOrientation(files, distHtml, 'dist/'),
-        entryScripts: distScripts.map((s) => normalizeArchivePath(`dist/${s}`)),
+        entryScripts: normalizedDistScripts,
         aliases,
         dependencies: pkg.dependencies,
       };
@@ -228,10 +245,10 @@ export function analyzeProjectFiles(
     };
   }
 
-  const scriptSrcs = extractScriptSrcs(rootHtml);
-  const sourceEntryScripts = scriptSrcs
-    .filter((src) => /\.(tsx?|jsx|mts)$/i.test(src))
-    .map((src) => normalizeArchivePath(src));
+  const scriptInfos = extractScriptInfos(rootHtml);
+  const sourceEntryScripts = scriptInfos
+    .filter((info) => /\.(tsx?|jsx|mts)$/i.test(info.src))
+    .map((info) => normalizeArchivePath(info.src));
 
   const missingEntry = sourceEntryScripts.find((entry) => !files.has(entry));
   if (missingEntry) {
@@ -261,20 +278,22 @@ export function analyzeProjectFiles(
     };
   }
 
-  // Check if static HTML references JS files that actually import bare npm packages without an importmap
+  // Only inspect <script type="module"> files for bare npm imports without an importmap
   const hasImportMap = /<script[^>]*type=["']importmap["'][^>]*>/i.test(rootHtml);
-  if (!hasImportMap) {
-    for (const src of scriptSrcs) {
-      const normalized = normalizeArchivePath(src);
+  const moduleScriptSrcs = scriptInfos
+    .filter((info) => info.isModule)
+    .map((info) => normalizeArchivePath(info.src));
+  if (!hasImportMap && moduleScriptSrcs.length > 0) {
+    for (const normalized of moduleScriptSrcs) {
       const jsCode = readText(files, normalized);
-      if (jsCode && /(?:from|import)\s+['"][^./'"][^'"]*['"]/.test(jsCode)) {
+      if (jsCode && /^\s*(?:import|export)\s+[^'"]*from\s+['"][^./'"][^'"]*['"]/m.test(jsCode)) {
         return {
           kind: 'source-build',
           title,
           entryHtmlPath: 'index.html',
           rootPrefix: '',
           orientation,
-          entryScripts: scriptSrcs.map((s) => normalizeArchivePath(s)),
+          entryScripts: moduleScriptSrcs,
           aliases,
           dependencies: pkg.dependencies,
         };
@@ -288,7 +307,7 @@ export function analyzeProjectFiles(
     entryHtmlPath: 'index.html',
     rootPrefix: '',
     orientation,
-    entryScripts: scriptSrcs.map((s) => normalizeArchivePath(s)),
+    entryScripts: scriptInfos.map((info) => normalizeArchivePath(info.src)),
     aliases,
     dependencies: pkg.dependencies,
   };

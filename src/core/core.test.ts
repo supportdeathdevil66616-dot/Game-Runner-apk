@@ -128,3 +128,39 @@ test('resolveVirtualFile resolves relative imports and tsconfig aliases', () => 
     'components/Hud.tsx',
   );
 });
+
+test('extractZipBuffer unwraps nested wrapper directories until index.html reaches root', async () => {
+  const archive = zipSync({
+    'outer/inner/index.html': strToU8('<title>Nested Game</title><canvas></canvas>'),
+    'outer/inner/main.js': strToU8('console.log("nested");'),
+  });
+  const files = await extractZipBuffer(archive);
+  assert.equal(files.has('index.html'), true);
+  assert.equal(files.has('main.js'), true);
+});
+
+test('analyzeProjectFiles keeps classic UMD scripts as static-html even with import-like strings', () => {
+  const classicMap = new Map<string, Uint8Array>([
+    ['index.html', strToU8('<title>Phaser Game</title><script src="./phaser.min.js"></script><script src="./game.js"></script>')],
+    ['phaser.min.js', strToU8('/* doc: import x from "phaser" */ window.Phaser = {};')],
+    ['game.js', strToU8('console.log(window.Phaser);')],
+  ]);
+  const res = analyzeProjectFiles(classicMap, 'phaser.zip');
+  assert.equal(res.kind, 'static-html');
+});
+
+test('transformEntryHtml gives local importMap precedence, strips base href, swaps Tailwind CDN, and keeps classic scripts', () => {
+  const rawHtml = `<!doctype html><html><head><base href="/"><script src="https://cdn.tailwindcss.com"></script><script type="importmap">{"imports":{"react":"https://aistudiocdn.com/react@^19.0.0","react/":"https://aistudiocdn.com/react@^19.0.0/"}}</script></head><body><script src="./phaser.min.js"></script><script type="module" src="/src/main.tsx"></script></body></html>`;
+  const out = transformEntryHtml(rawHtml, {
+    importMap: { react: '/vendor/libs/react.mjs', 'react/jsx-runtime': '/vendor/libs/react-jsx-runtime.mjs' },
+    replaceModuleScriptsWith: ['bundle.js'],
+  });
+
+  assert.equal(out.includes('<base'), false);
+  assert.match(out, /<script src="\/vendor\/tailwindcss-browser\.js"><\/script>/);
+  assert.match(out, /"react": "\/vendor\/libs\/react\.mjs"/);
+  assert.equal(out.includes('aistudiocdn.com/react'), false);
+  assert.match(out, /<script src="\.\/phaser\.min\.js"><\/script>/);
+  assert.match(out, /window\.process = window\.process/);
+});
+

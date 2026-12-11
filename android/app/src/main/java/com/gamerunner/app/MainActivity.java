@@ -3,6 +3,8 @@ package com.gamerunner.app;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.WindowManager;
+import android.webkit.ServiceWorkerClient;
+import android.webkit.ServiceWorkerController;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
@@ -36,6 +38,22 @@ public class MainActivity extends BridgeActivity {
                     return super.shouldInterceptRequest(view, request);
                 }
             });
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                ServiceWorkerController.getInstance().setServiceWorkerClient(
+                    new ServiceWorkerClient() {
+                        @Override
+                        public WebResourceResponse shouldInterceptRequest(WebResourceRequest request) {
+                            WebResourceResponse nativeGameResponse =
+                                LocalGameAssetHandler.tryIntercept(getApplicationContext(), request);
+                            if (nativeGameResponse != null) {
+                                return nativeGameResponse;
+                            }
+                            return bridge.getLocalServer().shouldInterceptRequest(request);
+                        }
+                    }
+                );
+            }
         }
     }
 
@@ -51,6 +69,7 @@ public class MainActivity extends BridgeActivity {
             settings.setMediaPlaybackRequiresUserGesture(false);
             settings.setUseWideViewPort(true);
             settings.setLoadWithOverviewMode(true);
+            settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
         }
     }
 }

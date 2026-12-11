@@ -33,28 +33,69 @@ export function rewriteRootRelativeHtmlAttributes(html: string): string {
   );
 }
 
+const BOOT_SHIM_SCRIPT = `<script>
+window.global = window.global || window;
+window.process = window.process || { env: { NODE_ENV: "production" } };
+window.tailwind = window.tailwind || {};
+(function () {
+  if (window.parent && window.parent !== window) {
+    var report = function (msg) {
+      try {
+        window.parent.postMessage({ type: "GAME_RUNNER_BOOT_ERROR", message: String(msg || "Erro desconhecido") }, window.location.origin);
+      } catch (e) {}
+    };
+    window.addEventListener("error", function (ev) {
+      if (ev && ev.error) {
+        report(ev.error.message || ev.message || ev.error);
+      } else if (ev && ev.target && (ev.target.tagName === "SCRIPT" || ev.target.tagName === "LINK")) {
+        var src = ev.target.src || ev.target.href || "";
+        if (src) report("Falha ao carregar recurso: " + src);
+      }
+    }, true);
+    window.addEventListener("unhandledrejection", function (ev) {
+      var r = ev && ev.reason;
+      report(r && r.message ? r.message : r);
+    });
+  }
+})();
+</script>`;
+
 export function transformEntryHtml(
   originalHtml: string,
   options: HtmlTransformOptions = {},
 ): string {
   let html = rewriteRootRelativeHtmlAttributes(originalHtml);
 
+  // Strip or fix <base href="/"> tags so relative URLs stay scoped inside /__game__/<id>/
+  html = html.replace(/<base\b[^>]*href=["'][^"']*["'][^>]*>/gi, '');
+
   // Strip Vite client script if present in source HTML
   html = html.replace(/<script\b[^>]*src=["']\.?\/?@vite\/client["'][^>]*>\s*<\/script>/gi, '');
 
-  // If source-build compiled scripts are replacing original TS/TSX <script> tags:
+  // Replace online Tailwind CDN with our bundled offline Tailwind browser runtime
+  html = html.replace(
+    /<script\b[^>]*src=["']https?:\/\/cdn\.tailwindcss\.com[^"']*["'][^>]*>\s*<\/script>/gi,
+    '<script src="/vendor/tailwindcss-browser.js"></script>',
+  );
+
+  // If source-build compiled scripts are replacing original entry module/TSX scripts:
   if (options.replaceModuleScriptsWith && options.replaceModuleScriptsWith.length > 0) {
     html = html.replace(
-      /<script\b[^>]*src=["'][^"']*\.(?:tsx?|jsx|mts|mjs|js)["'][^>]*>\s*<\/script>/gi,
-      (tag) => {
-        // Keep external CDN scripts untouched
-        if (/src=["'](?:https?:)?\/\//i.test(tag)) return tag;
-        return '';
+      /<script\b([^>]*)src=["']([^"']+\.(?:tsx?|jsx|mts|mjs|js))["'][^>]*>\s*<\/script>/gi,
+      (tag, attrs: string, src: string) => {
+        if (/^(?:https?:)?\/\//i.test(src) || src.startsWith('/vendor/')) return tag;
+        const isModule = /\btype\s*=\s*(?:"module"|'module'|module)\b/i.test(attrs);
+        const isSourceTs = /\.(?:tsx?|jsx|mts)$/i.test(src);
+        if (isModule || isSourceTs) {
+          return '';
+        }
+        // Keep classic non-module vendor scripts (e.g. ./phaser.min.js, ./ammo.js)
+        return tag;
       },
     );
   }
 
-  // Merge or inject importmap before any module script
+  // Merge or inject importmap before any module script (local/offline map takes precedence over external CDNs)
   if (options.importMap && Object.keys(options.importMap).length > 0) {
     let existingImports: Record<string, string> = {};
     html = html.replace(
@@ -72,10 +113,22 @@ export function transformEntryHtml(
       },
     );
 
+    const filteredExisting: Record<string, string> = {};
+    const localKeys = Object.keys(options.importMap);
+    for (const [key, val] of Object.entries(existingImports)) {
+      if (key.endsWith('/')) {
+        const coveredLocally = localKeys.some(
+          (lk) => lk === key.slice(0, -1) || lk.startsWith(key),
+        );
+        if (coveredLocally) continue;
+      }
+      filteredExisting[key] = val;
+    }
+
     const mergedMap = {
       imports: {
+        ...filteredExisting,
         ...options.importMap,
-        ...existingImports,
       },
     };
     const importMapTag = `<script type="importmap">\n${JSON.stringify(mergedMap, null, 2)}\n</script>`;
@@ -86,10 +139,19 @@ export function transformEntryHtml(
     }
   }
 
+  // Inject runtime shims (process/global/boot error listener) before module scripts
+  if (/<head[^>]*>/i.test(html)) {
+    html = html.replace(/<head[^>]*>/i, (m) => `${m}\n${BOOT_SHIM_SCRIPT}`);
+  } else {
+    html = `${BOOT_SHIM_SCRIPT}\n${html}`;
+  }
+
   // Inject offline Tailwind v4 browser runtime + CSS if project uses Tailwind
   const headAdditions: string[] = [];
   if (options.useTailwindBrowser) {
-    headAdditions.push('<script src="/vendor/tailwindcss-browser.js"></script>');
+    if (!html.includes('/vendor/tailwindcss-browser.js')) {
+      headAdditions.push('<script src="/vendor/tailwindcss-browser.js"></script>');
+    }
     headAdditions.push(
       `<style type="text/tailwindcss">\n${options.tailwindInlineCss ?? ''}\n</style>`,
     );

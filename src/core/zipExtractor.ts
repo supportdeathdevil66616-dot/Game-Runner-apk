@@ -12,25 +12,32 @@ function shouldIgnoreEntry(normalizedPath: string): boolean {
 export function stripCommonRootDirectory(
   entries: Map<string, Uint8Array>,
 ): Map<string, Uint8Array> {
-  const paths = Array.from(entries.keys());
-  if (paths.length === 0) return entries;
+  let current = entries;
 
-  const firstSlash = paths[0].indexOf('/');
-  if (firstSlash === -1) return entries;
-
-  const candidatePrefix = paths[0].slice(0, firstSlash + 1);
-  // Only strip if ALL entries reside under the same single root folder and there is no root index.html
-  const allSharePrefix = paths.every((p) => p.startsWith(candidatePrefix));
-  if (!allSharePrefix) return entries;
-
-  const stripped = new Map<string, Uint8Array>();
-  for (const [key, value] of entries.entries()) {
-    const nextKey = key.slice(candidatePrefix.length);
-    if (nextKey) {
-      stripped.set(nextKey, value);
+  while (current.size > 0) {
+    if (current.has('index.html') || current.has('dist/index.html')) {
+      return current;
     }
+
+    const paths = Array.from(current.keys());
+    const firstSlash = paths[0].indexOf('/');
+    if (firstSlash === -1) return current;
+
+    const candidatePrefix = paths[0].slice(0, firstSlash + 1);
+    const allSharePrefix = paths.every((p) => p.startsWith(candidatePrefix));
+    if (!allSharePrefix) return current;
+
+    const stripped = new Map<string, Uint8Array>();
+    for (const [key, value] of current.entries()) {
+      const nextKey = key.slice(candidatePrefix.length);
+      if (nextKey) {
+        stripped.set(nextKey, value);
+      }
+    }
+    current = stripped;
   }
-  return stripped;
+
+  return current;
 }
 
 export function extractZipBuffer(buffer: Uint8Array): Promise<Map<string, Uint8Array>> {

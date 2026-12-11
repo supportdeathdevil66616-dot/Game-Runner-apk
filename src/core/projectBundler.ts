@@ -65,20 +65,128 @@ function getEsbuildLoader(filePath: string): esbuild.Loader {
   const lower = filePath.toLowerCase();
   if (lower.endsWith('.tsx')) return 'tsx';
   if (lower.endsWith('.ts') || lower.endsWith('.mts')) return 'ts';
-  if (lower.endsWith('.jsx')) return 'jsx';
+  if (lower.endsWith('.jsx') || lower.endsWith('.js')) return 'jsx';
   if (lower.endsWith('.json')) return 'json';
   if (lower.endsWith('.css')) return 'css';
   return 'js';
 }
 
-function sanitizeVendorFilename(specifier: string): string {
-  return specifier.replace(/[^a-zA-Z0-9._-]/g, '_') + '.mjs';
+function hashUrlToFilename(urlStr: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < urlStr.length; i++) {
+    h ^= urlStr.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  const cleanHint = urlStr
+    .replace(/^https?:\/\/esm\.sh\//i, '')
+    .split('?')[0]
+    .replace(/[^a-zA-Z0-9._-]/g, '_')
+    .slice(-40);
+  return `${cleanHint}_${(h >>> 0).toString(36)}.mjs`;
+}
+
+function mapExternalToOfflineBare(spec: string): string | null {
+  if (isOfflineVendorPackage(spec)) return spec;
+  const clean = spec.replace(/^https?:\/\/esm\.sh\//i, '').replace(/^\//, '');
+  if (/^react@[^/]+\/?$/.test(clean)) return 'react';
+  if (/^react@[^/]+\/jsx-runtime/.test(clean)) return 'react/jsx-runtime';
+  if (/^react@[^/]+\/jsx-dev-runtime/.test(clean)) return 'react/jsx-dev-runtime';
+  if (/^react-dom@[^/]+\/?$/.test(clean)) return 'react-dom';
+  if (/^react-dom@[^/]+\/client/.test(clean)) return 'react-dom/client';
+  if (/^three@[^/]+\/?$/.test(clean)) return 'three';
+  return null;
+}
+
+async function cacheEsmModuleRecursive(
+  targetUrl: string,
+  extraFiles: Map<string, Uint8Array>,
+  urlToCachedFile: Map<string, string>,
+  inFlight: Set<string>,
+): Promise<string> {
+  const existing = urlToCachedFile.get(targetUrl);
+  if (existing) return existing;
+
+  const fileName = hashUrlToFilename(targetUrl);
+  const relPath = `__vendor_cache__/${fileName}`;
+  urlToCachedFile.set(targetUrl, fileName);
+
+  if (inFlight.has(targetUrl)) return fileName;
+  inFlight.add(targetUrl);
+
+  let response: Response;
+  try {
+    response = await fetch(targetUrl);
+  } catch {
+    throw new Error(
+      `Não foi possível baixar a dependência externa "${targetUrl}" para preparação offline.`,
+    );
+  }
+
+  if (!response.ok) {
+    throw new Error(
+      `Dependência externa não encontrada para preparação automática (HTTP ${response.status}).`,
+    );
+  }
+
+  const finalUrl = response.url || targetUrl;
+  const contentType = response.headers.get('content-type') ?? '';
+  const body = await response.text();
+
+  if (contentType.includes('text/css')) {
+    const cssRel = `__vendor_cache__/${fileName.replace(/\.mjs$/, '.css')}`;
+    extraFiles.set(cssRel, encoder.encode(body));
+    const cssInjector = `const l=document.createElement('link');l.rel='stylesheet';l.href='./${cssRel}';document.head.appendChild(l);export {};`;
+    extraFiles.set(relPath, encoder.encode(cssInjector));
+    return fileName;
+  }
+
+  // Rewrite all static/dynamic module specifiers referencing esm.sh paths or relative chunks
+  const subTargets = new Map<string, string>();
+  const importRegex = /(\b(?:from|import)\s*\(?\s*["'])([^"']+)(["'])/g;
+  let m: RegExpExecArray | null;
+  while ((m = importRegex.exec(body)) !== null) {
+    const rawSpec = m[2];
+    const offlineBare = mapExternalToOfflineBare(rawSpec);
+    if (offlineBare) {
+      subTargets.set(rawSpec, offlineBare);
+      continue;
+    }
+    if (
+      rawSpec.startsWith('/') ||
+      rawSpec.startsWith('./') ||
+      rawSpec.startsWith('../') ||
+      /^https?:\/\/esm\.sh\//i.test(rawSpec)
+    ) {
+      const resolvedUrl = new URL(rawSpec, finalUrl).href;
+      if (!subTargets.has(rawSpec)) {
+        const subFile = await cacheEsmModuleRecursive(
+          resolvedUrl,
+          extraFiles,
+          urlToCachedFile,
+          inFlight,
+        );
+        subTargets.set(rawSpec, `./${subFile}`);
+      }
+    }
+  }
+
+  const rewritten = body.replace(
+    /(\b(?:from|import)\s*\(?\s*["'])([^"']+)(["'])/g,
+    (full, prefix: string, rawSpec: string, suffix: string) => {
+      const replacement = subTargets.get(rawSpec);
+      return replacement ? `${prefix}${replacement}${suffix}` : full;
+    },
+  );
+
+  extraFiles.set(relPath, encoder.encode(rewritten));
+  return fileName;
 }
 
 async function fetchExternalPackageToCache(
   specifier: string,
   extraFiles: Map<string, Uint8Array>,
   dynamicImportMap: Record<string, string>,
+  urlToCachedFile: Map<string, string>,
 ): Promise<string> {
   if (dynamicImportMap[specifier]) {
     return dynamicImportMap[specifier];
@@ -90,25 +198,13 @@ async function fetchExternalPackageToCache(
   }
 
   const esmUrl = `https://esm.sh/${specifier}?bundle&external=react,react-dom,three`;
-  let response: Response;
-  try {
-    response = await fetch(esmUrl);
-  } catch {
-    throw new Error(
-      `Não foi possível baixar a dependência "${specifier}" para preparação offline.`,
-    );
-  }
-
-  if (!response.ok) {
-    throw new Error(
-      `Dependência "${specifier}" não encontrada para preparação automática (HTTP ${response.status}).`,
-    );
-  }
-
-  const code = await response.text();
-  const relPath = `__vendor_cache__/${sanitizeVendorFilename(specifier)}`;
-  extraFiles.set(relPath, encoder.encode(code));
-  const localUrl = `./${relPath}`;
+  const entryFileName = await cacheEsmModuleRecursive(
+    esmUrl,
+    extraFiles,
+    urlToCachedFile,
+    new Set(),
+  );
+  const localUrl = `./__vendor_cache__/${entryFileName}`;
   dynamicImportMap[specifier] = localUrl;
   return localUrl;
 }
@@ -227,6 +323,7 @@ export async function prepareGameProject(
 
   const usedOfflineImports: Record<string, string> = {};
   const dynamicImportMap: Record<string, string> = {};
+  const urlToCachedFile = new Map<string, string>();
   const collectedTailwindCss: string[] = [];
   let usesTailwind = false;
 
@@ -247,11 +344,15 @@ export async function prepareGameProject(
     }
   }
 
-  // Collect inline CSS linked directly in index.html if it contains @import "tailwindcss"
-  const cssLinkRegex = /<link\b[^>]*rel=["']stylesheet["'][^>]*href=["']([^"']+)["'][^>]*>/gi;
-  let cssMatch: RegExpExecArray | null;
-  while ((cssMatch = cssLinkRegex.exec(entryHtmlRaw)) !== null) {
-    const href = cssMatch[1];
+  // Collect inline CSS linked directly in index.html if it contains @import "tailwindcss" (any attribute order)
+  const linkTagRegex = /<link\b([^>]*)>/gi;
+  let linkMatch: RegExpExecArray | null;
+  while ((linkMatch = linkTagRegex.exec(entryHtmlRaw)) !== null) {
+    const attrs = linkMatch[1];
+    if (!/\brel\s*=\s*["']stylesheet["']/i.test(attrs)) continue;
+    const hrefMatch = attrs.match(/\bhref\s*=\s*["']([^"']+)["']/i);
+    if (!hrefMatch) continue;
+    const href = hrefMatch[1];
     if (/^(https?:)?\/\//i.test(href)) continue;
     const normCss = normalizeArchivePath(href);
     const cssBytes = rawFiles.get(normCss);
@@ -260,7 +361,7 @@ export async function prepareGameProject(
       if (cssRes.usesTailwind) {
         usesTailwind = true;
         collectedTailwindCss.push(cssRes.tailwindCss);
-        processedHtml = processedHtml.replace(cssMatch[0], '');
+        processedHtml = processedHtml.replace(linkMatch[0], '');
       }
     }
   }
@@ -284,6 +385,12 @@ export async function prepareGameProject(
           }
         }
 
+        // Check Vite query suffixes (?raw, ?url)
+        const queryIdx = spec.indexOf('?');
+        const querySuffix = queryIdx >= 0 ? spec.slice(queryIdx + 1) : '';
+        const isRawImport = /(?:^|&)raw(?:=|&|$)/.test(querySuffix);
+        const isUrlImport = /(?:^|&)url(?:=|&|$)/.test(querySuffix);
+
         // Relative, root-relative, or tsconfig alias resolution inside ZIP
         if (spec.startsWith('.') || spec.startsWith('/') || spec.startsWith('@/')) {
           const resolved = resolveVirtualFile(
@@ -293,16 +400,20 @@ export async function prepareGameProject(
             analysis.aliases,
           );
           if (resolved) {
-            if (isStaticAssetPath(resolved)) {
+            if (isRawImport) {
+              return { path: resolved, namespace: 'zip-raw' };
+            }
+            if (isUrlImport || isStaticAssetPath(resolved)) {
               return { path: resolved, namespace: 'zip-asset' };
             }
             return { path: resolved, namespace: 'zip-fs' };
           }
           // Check public/ folder for root-relative asset imports
           if (spec.startsWith('/')) {
-            const pubCandidate = normalizeArchivePath(`public/${spec}`);
+            const cleanSpec = spec.split('?')[0];
+            const pubCandidate = normalizeArchivePath(`public/${cleanSpec}`);
             if (rawFiles.has(pubCandidate)) {
-              return { path: spec.slice(1), namespace: 'zip-asset' };
+              return { path: cleanSpec.slice(1), namespace: 'zip-asset' };
             }
           }
           throw new Error(`Arquivo não encontrado durante a compilação: "${spec}" (importado por "${args.importer}").`);
@@ -320,9 +431,20 @@ export async function prepareGameProject(
           return { path: inZipNodeModules, namespace: 'zip-fs' };
         }
 
-        // Otherwise resolve from online esm.sh and cache locally in IndexedDB
-        await fetchExternalPackageToCache(spec, output, dynamicImportMap);
+        // Otherwise resolve from online esm.sh and recursively cache module graph locally
+        await fetchExternalPackageToCache(spec, output, dynamicImportMap, urlToCachedFile);
         return { path: spec, external: true };
+      });
+
+      build.onLoad({ filter: /.*/, namespace: 'zip-raw' }, (args) => {
+        const bytes = rawFiles.get(args.path);
+        if (!bytes) {
+          throw new Error(`Arquivo ausente no projeto: ${args.path}`);
+        }
+        return {
+          contents: `export default ${JSON.stringify(decoder.decode(bytes))};`,
+          loader: 'js',
+        };
       });
 
       build.onLoad({ filter: /.*/, namespace: 'zip-asset' }, (args) => {

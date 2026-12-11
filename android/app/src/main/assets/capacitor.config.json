@@ -6,7 +6,7 @@
 		"androidScheme": "https"
 	},
 	"android": {
-		"allowMixedContent": false,
-		"webContentsDebuggingEnabled": false
+		"allowMixedContent": true,
+		"webContentsDebuggingEnabled": true
 	}
 }
