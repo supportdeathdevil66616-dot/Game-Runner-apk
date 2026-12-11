@@ -3,13 +3,15 @@ apply plugin: 'com.android.application'
 android {
     namespace "com.gamerunner.app"
     compileSdk rootProject.ext.compileSdkVersion
-    signingConfigs {
-        debug {
-            storeFile file('debug.keystore')
-            storeType 'PKCS12'
-            storePassword 'android'
-            keyAlias 'androiddebugkey'
-            keyPassword 'android'
+    if (file('debug.keystore').exists()) {
+        signingConfigs {
+            debug {
+                storeFile file('debug.keystore')
+                storeType 'PKCS12'
+                storePassword 'android'
+                keyAlias 'androiddebugkey'
+                keyPassword 'android'
+            }
         }
     }
     defaultConfig {
@@ -28,7 +30,9 @@ android {
     }
     buildTypes {
         debug {
-            signingConfig signingConfigs.debug
+            if (file('debug.keystore').exists()) {
+                signingConfig signingConfigs.debug
+            }
         }
         release {
             minifyEnabled false
