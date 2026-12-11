@@ -12,6 +12,7 @@ export interface ProjectAnalysis {
   entryScripts: string[];
   aliases: Record<string, string[]>;
   dependencies: string[];
+  dependencyVersions?: Record<string, string>;
   unsupportedReason?: string;
 }
 
@@ -33,22 +34,29 @@ function stripJsonComments(raw: string): string {
 function parsePackageJson(raw: string | null): {
   name?: string;
   dependencies: string[];
+  dependencyVersions: Record<string, string>;
   scripts: Record<string, string>;
 } {
-  if (!raw) return { dependencies: [], scripts: {} };
+  if (!raw) return { dependencies: [], dependencyVersions: {}, scripts: {} };
   try {
     const parsed = JSON.parse(raw) as {
       name?: string;
       dependencies?: Record<string, string>;
+      devDependencies?: Record<string, string>;
       scripts?: Record<string, string>;
+    };
+    const dependencyVersions: Record<string, string> = {
+      ...(parsed.devDependencies ?? {}),
+      ...(parsed.dependencies ?? {}),
     };
     return {
       name: typeof parsed.name === 'string' ? parsed.name : undefined,
       dependencies: parsed.dependencies ? Object.keys(parsed.dependencies) : [],
+      dependencyVersions,
       scripts: parsed.scripts ?? {},
     };
   } catch {
-    return { dependencies: [], scripts: {} };
+    return { dependencies: [], dependencyVersions: {}, scripts: {} };
   }
 }
 
@@ -275,6 +283,7 @@ export function analyzeProjectFiles(
       entryScripts: sourceEntryScripts,
       aliases,
       dependencies: pkg.dependencies,
+      dependencyVersions: pkg.dependencyVersions,
     };
   }
 
@@ -296,6 +305,7 @@ export function analyzeProjectFiles(
           entryScripts: moduleScriptSrcs,
           aliases,
           dependencies: pkg.dependencies,
+          dependencyVersions: pkg.dependencyVersions,
         };
       }
     }
@@ -310,5 +320,6 @@ export function analyzeProjectFiles(
     entryScripts: scriptInfos.map((info) => normalizeArchivePath(info.src)),
     aliases,
     dependencies: pkg.dependencies,
+    dependencyVersions: pkg.dependencyVersions,
   };
 }

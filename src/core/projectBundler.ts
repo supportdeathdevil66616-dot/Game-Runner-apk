@@ -5,6 +5,7 @@ import type { ProjectAnalysis } from './projectAnalyzer';
 import { transformEntryHtml } from './htmlTransform';
 import {
   OFFLINE_IMPORT_MAP,
+  getPackageRootName,
   isOfflineVendorPackage,
   isStaticAssetPath,
   resolveVirtualFile,
@@ -182,11 +183,36 @@ async function cacheEsmModuleRecursive(
   return fileName;
 }
 
+function buildVersionedEsmSpecifier(
+  specifier: string,
+  dependencyVersions?: Record<string, string>,
+): string {
+  if (!dependencyVersions) return specifier;
+  const rootPkg = getPackageRootName(specifier);
+  if (rootPkg === 'react' || rootPkg === 'react-dom' || rootPkg === 'three') {
+    return specifier;
+  }
+  const declared = dependencyVersions[rootPkg];
+  if (!declared || /^(?:workspace:|file:|link:|git|https?:)/i.test(declared)) {
+    return specifier;
+  }
+  const cleanVer = declared.trim();
+  if (!cleanVer || cleanVer === '*' || cleanVer === 'latest') {
+    return specifier;
+  }
+  if (specifier === rootPkg) {
+    return `${rootPkg}@${cleanVer}`;
+  }
+  const subpath = specifier.slice(rootPkg.length);
+  return `${rootPkg}@${cleanVer}${subpath}`;
+}
+
 async function fetchExternalPackageToCache(
   specifier: string,
   extraFiles: Map<string, Uint8Array>,
   dynamicImportMap: Record<string, string>,
   urlToCachedFile: Map<string, string>,
+  dependencyVersions?: Record<string, string>,
 ): Promise<string> {
   if (dynamicImportMap[specifier]) {
     return dynamicImportMap[specifier];
@@ -197,7 +223,8 @@ async function fetchExternalPackageToCache(
     );
   }
 
-  const esmUrl = `https://esm.sh/${specifier}?bundle&external=react,react-dom,three`;
+  const versioned = buildVersionedEsmSpecifier(specifier, dependencyVersions);
+  const esmUrl = `https://esm.sh/${versioned}?bundle&external=react,react-dom,three`;
   const entryFileName = await cacheEsmModuleRecursive(
     esmUrl,
     extraFiles,
@@ -385,11 +412,12 @@ export async function prepareGameProject(
           }
         }
 
-        // Check Vite query suffixes (?raw, ?url)
+        // Check Vite query suffixes (?raw, ?url, ?worker)
         const queryIdx = spec.indexOf('?');
         const querySuffix = queryIdx >= 0 ? spec.slice(queryIdx + 1) : '';
         const isRawImport = /(?:^|&)raw(?:=|&|$)/.test(querySuffix);
         const isUrlImport = /(?:^|&)url(?:=|&|$)/.test(querySuffix);
+        const isWorkerImport = /(?:^|&)worker(?:=|&|$)/.test(querySuffix);
 
         // Relative, root-relative, or tsconfig alias resolution inside ZIP
         if (spec.startsWith('.') || spec.startsWith('/') || spec.startsWith('@/')) {
@@ -400,6 +428,9 @@ export async function prepareGameProject(
             analysis.aliases,
           );
           if (resolved) {
+            if (isWorkerImport) {
+              return { path: resolved, namespace: 'zip-worker' };
+            }
             if (isRawImport) {
               return { path: resolved, namespace: 'zip-raw' };
             }
@@ -432,8 +463,94 @@ export async function prepareGameProject(
         }
 
         // Otherwise resolve from online esm.sh and recursively cache module graph locally
-        await fetchExternalPackageToCache(spec, output, dynamicImportMap, urlToCachedFile);
+        await fetchExternalPackageToCache(
+          spec,
+          output,
+          dynamicImportMap,
+          urlToCachedFile,
+          analysis.dependencyVersions,
+        );
         return { path: spec, external: true };
+      });
+
+      build.onLoad({ filter: /.*/, namespace: 'zip-worker' }, async (args) => {
+        const workerPlugin: esbuild.Plugin = {
+          name: 'game-runner-worker-fs',
+          setup(workerBuild) {
+            workerBuild.onResolve({ filter: /.*/ }, async (wArgs) => {
+              const spec = wArgs.path;
+              if (/^https?:\/\//i.test(spec)) {
+                return { path: spec, external: true };
+              }
+              if (wArgs.kind === 'entry-point') {
+                const cleanEntry = normalizeArchivePath(spec);
+                if (rawFiles.has(cleanEntry)) {
+                  return { path: cleanEntry, namespace: 'w-fs' };
+                }
+              }
+              if (spec.startsWith('.') || spec.startsWith('/') || spec.startsWith('@/')) {
+                const resolved = resolveVirtualFile(
+                  rawFiles,
+                  spec,
+                  wArgs.importer || args.path,
+                  analysis.aliases,
+                );
+                if (resolved) {
+                  return { path: resolved, namespace: 'w-fs' };
+                }
+                throw new Error(`Arquivo de worker não encontrado: "${spec}"`);
+              }
+              if (isOfflineVendorPackage(spec)) {
+                return { path: OFFLINE_IMPORT_MAP[spec], external: true };
+              }
+              const inZip = resolveNodeModulesInZip(rawFiles, spec);
+              if (inZip) {
+                return { path: inZip, namespace: 'w-fs' };
+              }
+              const localCached = await fetchExternalPackageToCache(
+                spec,
+                output,
+                dynamicImportMap,
+                urlToCachedFile,
+                analysis.dependencyVersions,
+              );
+              return { path: localCached, external: true };
+            });
+
+            workerBuild.onLoad({ filter: /.*/, namespace: 'w-fs' }, (wArgs) => {
+              const bytes = rawFiles.get(wArgs.path);
+              if (!bytes) {
+                throw new Error(`Arquivo ausente no worker: ${wArgs.path}`);
+              }
+              return {
+                contents: decoder.decode(bytes),
+                loader: getEsbuildLoader(wArgs.path),
+              };
+            });
+          },
+        };
+
+        const workerResult = await esbuild.build({
+          entryPoints: [args.path],
+          bundle: true,
+          write: false,
+          format: 'esm',
+          platform: 'browser',
+          target: ['es2020'],
+          minifyWhitespace: true,
+          minifySyntax: true,
+          minifyIdentifiers: false,
+          plugins: [workerPlugin],
+        });
+
+        const workerCode = workerResult.outputFiles?.[0]?.contents ?? new Uint8Array();
+        const workerName = `worker_${hashUrlToFilename(args.path).replace(/\.mjs$/, '.js')}`;
+        output.set(workerName, workerCode);
+
+        return {
+          contents: `const _u = new URL("./${workerName}", import.meta.url).href;\nexport default class ViteWorker extends Worker { constructor(opts) { super(_u, Object.assign({ type: "module" }, opts || {})); } }\n`,
+          loader: 'js',
+        };
       });
 
       build.onLoad({ filter: /.*/, namespace: 'zip-raw' }, (args) => {
@@ -496,7 +613,9 @@ export async function prepareGameProject(
       outdir: 'dist-virtual',
       entryNames: 'bundle',
       jsx: 'automatic',
-      minify: true,
+      minifyWhitespace: true,
+      minifySyntax: true,
+      minifyIdentifiers: false,
       sourcemap: false,
       plugins: [virtualPlugin],
       define: {

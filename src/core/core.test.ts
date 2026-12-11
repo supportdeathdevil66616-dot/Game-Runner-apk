@@ -164,3 +164,14 @@ test('transformEntryHtml gives local importMap precedence, strips base href, swa
   assert.match(out, /window\.process = window\.process/);
 });
 
+test('analyzeProjectFiles extracts dependencyVersions from package.json', () => {
+  const pkgMap = new Map<string, Uint8Array>([
+    ['package.json', strToU8(JSON.stringify({ dependencies: { 'simplex-noise': '^2.4.0', three: '^0.160.0' } }))],
+    ['index.html', strToU8('<script type="module" src="/src/main.tsx"></script>')],
+    ['src/main.tsx', strToU8('console.log(1)')],
+  ]);
+  const res = analyzeProjectFiles(pkgMap, 'voxel.zip');
+  assert.equal(res.kind, 'source-build');
+  assert.equal(res.dependencyVersions?.['simplex-noise'], '^2.4.0');
+});
+
