@@ -1,0 +1,6 @@
+{
+  "name": "GAME RUNNER",
+  "description": "Importe arquivos ZIP de jogos e aplicações HTML5, React, Vite ou WebGL e execute localmente em tela cheia.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

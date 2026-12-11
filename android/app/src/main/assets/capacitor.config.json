@@ -1,0 +1,12 @@
+{
+	"appId": "com.gamerunner.app",
+	"appName": "GAME RUNNER",
+	"webDir": "dist",
+	"server": {
+		"androidScheme": "https"
+	},
+	"android": {
+		"allowMixedContent": false,
+		"webContentsDebuggingEnabled": false
+	}
+}

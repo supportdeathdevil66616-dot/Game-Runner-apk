@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">GAME RUNNER</string>
+    <string name="title_activity_main">GAME RUNNER</string>
+    <string name="package_name">com.gamerunner.app</string>
+    <string name="custom_url_scheme">com.gamerunner.app</string>
+</resources>
