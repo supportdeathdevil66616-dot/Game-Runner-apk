@@ -1,24 +1,35 @@
+import { getAppBasePath, withBasePath } from './basePath';
 import { normalizeArchivePath } from './mimeTypes';
 
-export const OFFLINE_IMPORT_MAP: Record<string, string> = {
-  react: '/vendor/libs/react.mjs',
-  'react/jsx-runtime': '/vendor/libs/react-jsx-runtime.mjs',
-  'react/jsx-dev-runtime': '/vendor/libs/react-jsx-dev-runtime.mjs',
-  'react-dom': '/vendor/libs/react-dom.mjs',
-  'react-dom/client': '/vendor/libs/react-dom-client.mjs',
-  three: '/vendor/libs/three.mjs',
-  'three/addons/controls/OrbitControls.js': '/vendor/libs/three-addons/controls/OrbitControls.js',
-  'three/examples/jsm/controls/OrbitControls.js': '/vendor/libs/three-addons/controls/OrbitControls.js',
-  'three/examples/jsm/controls/OrbitControls': '/vendor/libs/three-addons/controls/OrbitControls.js',
-  'three/addons/controls/OrbitControls': '/vendor/libs/three-addons/controls/OrbitControls.js',
-  'three/addons/loaders/GLTFLoader.js': '/vendor/libs/three-addons/loaders/GLTFLoader.js',
-  'three/examples/jsm/loaders/GLTFLoader.js': '/vendor/libs/three-addons/loaders/GLTFLoader.js',
-  'three/examples/jsm/loaders/GLTFLoader': '/vendor/libs/three-addons/loaders/GLTFLoader.js',
-  'three/addons/loaders/GLTFLoader': '/vendor/libs/three-addons/loaders/GLTFLoader.js',
-  'lucide-react': '/vendor/libs/lucide-react.mjs',
-  'motion/react': '/vendor/libs/motion-react.mjs',
-  'framer-motion': '/vendor/libs/motion-react.mjs',
+const OFFLINE_IMPORT_REL_PATHS: Record<string, string> = {
+  react: 'vendor/libs/react.mjs',
+  'react/jsx-runtime': 'vendor/libs/react-jsx-runtime.mjs',
+  'react/jsx-dev-runtime': 'vendor/libs/react-jsx-dev-runtime.mjs',
+  'react-dom': 'vendor/libs/react-dom.mjs',
+  'react-dom/client': 'vendor/libs/react-dom-client.mjs',
+  three: 'vendor/libs/three.mjs',
+  'three/addons/controls/OrbitControls.js': 'vendor/libs/three-addons/controls/OrbitControls.js',
+  'three/examples/jsm/controls/OrbitControls.js': 'vendor/libs/three-addons/controls/OrbitControls.js',
+  'three/examples/jsm/controls/OrbitControls': 'vendor/libs/three-addons/controls/OrbitControls.js',
+  'three/addons/controls/OrbitControls': 'vendor/libs/three-addons/controls/OrbitControls.js',
+  'three/addons/loaders/GLTFLoader.js': 'vendor/libs/three-addons/loaders/GLTFLoader.js',
+  'three/examples/jsm/loaders/GLTFLoader.js': 'vendor/libs/three-addons/loaders/GLTFLoader.js',
+  'three/examples/jsm/loaders/GLTFLoader': 'vendor/libs/three-addons/loaders/GLTFLoader.js',
+  'three/addons/loaders/GLTFLoader': 'vendor/libs/three-addons/loaders/GLTFLoader.js',
+  'lucide-react': 'vendor/libs/lucide-react.mjs',
+  'motion/react': 'vendor/libs/motion-react.mjs',
+  'framer-motion': 'vendor/libs/motion-react.mjs',
 };
+
+export function getOfflineImportMap(basePath = getAppBasePath()): Record<string, string> {
+  const result: Record<string, string> = {};
+  for (const [spec, relPath] of Object.entries(OFFLINE_IMPORT_REL_PATHS)) {
+    result[spec] = withBasePath(relPath, basePath);
+  }
+  return result;
+}
+
+export const OFFLINE_IMPORT_MAP: Record<string, string> = getOfflineImportMap();
 
 const CODE_EXTENSIONS = [
   '',

@@ -5,8 +5,19 @@ import path from 'node:path';
 import { defineConfig } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
 
+function normalizeViteBase(raw?: string): string {
+  if (!raw) return '/';
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === '/') return '/';
+  const withLead = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+  return withLead.endsWith('/') ? withLead : `${withLead}/`;
+}
+
 export default defineConfig(() => {
+  const basePath = normalizeViteBase(process.env.VITE_BASE_PATH);
+
   return {
+    base: basePath,
     plugins: [
       react(),
       tailwindcss(),
@@ -24,7 +35,7 @@ export default defineConfig(() => {
           'pwa-maskable-512x512.png',
         ],
         manifest: {
-          id: '/',
+          id: basePath,
           name: 'GAME RUNNER',
           short_name: 'GameRunner',
           description:
@@ -32,23 +43,23 @@ export default defineConfig(() => {
           theme_color: '#0B0F14',
           background_color: '#0B0F14',
           display: 'fullscreen',
-          start_url: '/',
-          scope: '/',
+          start_url: basePath,
+          scope: basePath,
           icons: [
             {
-              src: '/pwa-192x192.png',
+              src: `${basePath}pwa-192x192.png`,
               sizes: '192x192',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: '/pwa-512x512.png',
+              src: `${basePath}pwa-512x512.png`,
               sizes: '512x512',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: '/pwa-maskable-512x512.png',
+              src: `${basePath}pwa-maskable-512x512.png`,
               sizes: '512x512',
               type: 'image/png',
               purpose: 'maskable',

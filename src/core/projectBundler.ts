@@ -1,5 +1,6 @@
 import { Capacitor } from '@capacitor/core';
 import * as esbuild from 'esbuild-wasm';
+import { withBasePath } from './basePath';
 import { getMimeType, normalizeArchivePath } from './mimeTypes';
 import type { ProjectAnalysis } from './projectAnalyzer';
 import { transformEntryHtml } from './htmlTransform';
@@ -25,7 +26,7 @@ let esbuildInitPromise: Promise<void> | null = null;
 async function ensureEsbuildReady(): Promise<void> {
   if (!esbuildInitPromise) {
     esbuildInitPromise = (async () => {
-      const wasmAbsUrl = new URL('/vendor/esbuild.wasm', window.location.origin).href;
+      const wasmAbsUrl = new URL(withBasePath('vendor/esbuild.wasm'), window.location.origin).href;
       if (Capacitor.isNativePlatform()) {
         const res = await fetch(wasmAbsUrl);
         if (!res.ok) {

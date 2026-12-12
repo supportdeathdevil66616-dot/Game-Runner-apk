@@ -5,7 +5,8 @@ import { getMimeType, normalizeArchivePath } from './mimeTypes';
 import { extractZipBuffer } from './zipExtractor';
 import { analyzeProjectFiles } from './projectAnalyzer';
 import { transformEntryHtml } from './htmlTransform';
-import { resolveVirtualFile } from './virtualResolver';
+import { normalizeBasePath, withBasePath } from './basePath';
+import { resolveVirtualFile, getOfflineImportMap } from './virtualResolver';
 
 test('getMimeType resolves web, audio, and 3D asset types accurately', () => {
   assert.equal(getMimeType('index.html'), 'text/html; charset=utf-8');
@@ -174,4 +175,28 @@ test('analyzeProjectFiles extracts dependencyVersions from package.json', () => 
   assert.equal(res.kind, 'source-build');
   assert.equal(res.dependencyVersions?.['simplex-noise'], '^2.4.0');
 });
+
+test('basePath helpers and transformEntryHtml support GitHub Pages subpaths', () => {
+  assert.equal(normalizeBasePath(undefined), '/');
+  assert.equal(normalizeBasePath('/Game-Runner-apk'), '/Game-Runner-apk/');
+  assert.equal(normalizeBasePath('Game-Runner-apk/'), '/Game-Runner-apk/');
+  assert.equal(withBasePath('__game__/ping', '/Game-Runner-apk/'), '/Game-Runner-apk/__game__/ping');
+  assert.equal(withBasePath('/vendor/esbuild.wasm', '/Game-Runner-apk/'), '/Game-Runner-apk/vendor/esbuild.wasm');
+
+  const subImportMap = getOfflineImportMap('/Game-Runner-apk/');
+  assert.equal(subImportMap.react, '/Game-Runner-apk/vendor/libs/react.mjs');
+
+  const rawHtml = `<!doctype html><html><head><script src="https://cdn.tailwindcss.com"></script></head><body><script type="module" src="/src/main.tsx"></script></body></html>`;
+  const out = transformEntryHtml(rawHtml, {
+    basePath: '/Game-Runner-apk/',
+    importMap: subImportMap,
+    replaceModuleScriptsWith: ['bundle.js'],
+    useTailwindBrowser: true,
+    tailwindInlineCss: '@import "tailwindcss";',
+  });
+
+  assert.match(out, /"react": "\/Game-Runner-apk\/vendor\/libs\/react\.mjs"/);
+  assert.match(out, /<script src="\/Game-Runner-apk\/vendor\/tailwindcss-browser\.js"><\/script>/);
+});
+
 

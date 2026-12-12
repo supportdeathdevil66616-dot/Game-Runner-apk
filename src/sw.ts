@@ -1,5 +1,6 @@
 /// <reference lib="webworker" />
 import { cleanupOutdatedCaches, precacheAndRoute } from 'workbox-precaching';
+import { getAppBasePath, withBasePath } from './core/basePath';
 import { getMimeType, normalizeArchivePath } from './core/mimeTypes';
 
 declare let self: ServiceWorkerGlobalScope & {
@@ -131,7 +132,14 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  if (url.pathname === '/__game__/ping') {
+  const basePath = getAppBasePath();
+  const gamePrefix = withBasePath('__game__/', basePath);
+  const vendorPrefix = withBasePath('vendor/', basePath);
+  const assetsPrefix = withBasePath('assets/', basePath);
+  const swPath = withBasePath('sw.js', basePath);
+  const manifestPath = withBasePath('manifest.webmanifest', basePath);
+
+  if (url.pathname === `${gamePrefix}ping`) {
     event.respondWith(
       new Response(JSON.stringify({ ok: true }), {
         status: 200,
@@ -144,8 +152,8 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  if (url.pathname.startsWith('/__game__/')) {
-    const rest = url.pathname.slice('/__game__/'.length);
+  if (url.pathname.startsWith(gamePrefix)) {
+    const rest = url.pathname.slice(gamePrefix.length);
     const slashIdx = rest.indexOf('/');
     const gameId = decodeURIComponent(slashIdx === -1 ? rest : rest.slice(0, slashIdx));
     const relPath = slashIdx === -1 ? 'index.html' : rest.slice(slashIdx + 1);
@@ -157,26 +165,33 @@ self.addEventListener('fetch', (event) => {
   // Referrer-aware fallback for root-relative fetches from inside a running game iframe
   if (
     event.request.referrer &&
+    !url.pathname.startsWith(vendorPrefix) &&
     !url.pathname.startsWith('/vendor/') &&
-    !url.pathname.startsWith('/assets/') &&
-    url.pathname !== '/sw.js' &&
-    url.pathname !== '/manifest.webmanifest'
+    !url.pathname.startsWith(assetsPrefix) &&
+    url.pathname !== swPath &&
+    url.pathname !== manifestPath
   ) {
     try {
       const refUrl = new URL(event.request.referrer);
-      const match = refUrl.pathname.match(/^\/__game__\/([^/]+)\//);
-      if (match) {
-        const gameId = decodeURIComponent(match[1]);
-        const relPath = decodeURIComponent(url.pathname.slice(1));
-        event.respondWith(
-          readGameFile(gameId, relPath).then((record) => {
-            if (record) {
-              return buildFileResponse(record, event.request);
-            }
-            return fetch(event.request);
-          }),
-        );
-        return;
+      if (refUrl.pathname.startsWith(gamePrefix)) {
+        const refRest = refUrl.pathname.slice(gamePrefix.length);
+        const refSlash = refRest.indexOf('/');
+        if (refSlash > 0) {
+          const gameId = decodeURIComponent(refRest.slice(0, refSlash));
+          const strippedPath = url.pathname.startsWith(basePath)
+            ? url.pathname.slice(basePath.length)
+            : url.pathname.slice(1);
+          const relPath = decodeURIComponent(strippedPath);
+          event.respondWith(
+            readGameFile(gameId, relPath).then((record) => {
+              if (record) {
+                return buildFileResponse(record, event.request);
+              }
+              return fetch(event.request);
+            }),
+          );
+          return;
+        }
       }
     } catch {
       // ignore invalid referrer

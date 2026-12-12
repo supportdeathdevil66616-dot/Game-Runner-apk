@@ -1,4 +1,7 @@
+import { getAppBasePath, normalizeBasePath, withBasePath } from './basePath';
+
 export interface HtmlTransformOptions {
+  basePath?: string;
   importMap?: Record<string, string>;
   replaceModuleScriptsWith?: string[];
   extraCssFiles?: string[];
@@ -6,7 +9,9 @@ export interface HtmlTransformOptions {
   useTailwindBrowser?: boolean;
 }
 
-function isExternalOrSpecialUrl(url: string): boolean {
+function isExternalOrSpecialUrl(url: string, basePath: string): boolean {
+  const vendorPrefix = withBasePath('vendor/', basePath);
+  const gamePrefix = withBasePath('__game__/', basePath);
   return (
     url.startsWith('http://') ||
     url.startsWith('https://') ||
@@ -15,16 +20,22 @@ function isExternalOrSpecialUrl(url: string): boolean {
     url.startsWith('blob:') ||
     url.startsWith('/vendor/') ||
     url.startsWith('/__game__/') ||
+    url.startsWith(vendorPrefix) ||
+    url.startsWith(gamePrefix) ||
     url.startsWith('#')
   );
 }
 
-export function rewriteRootRelativeHtmlAttributes(html: string): string {
+export function rewriteRootRelativeHtmlAttributes(
+  html: string,
+  basePath = getAppBasePath(),
+): string {
+  const normBase = normalizeBasePath(basePath);
   return html.replace(
     /\b(src|href)\s*=\s*("([^"]*)"|'([^']*)')/gi,
     (fullMatch, attr: string, _quoted: string, dblVal?: string, sglVal?: string) => {
       const rawUrl = dblVal ?? sglVal ?? '';
-      if (!rawUrl.startsWith('/') || isExternalOrSpecialUrl(rawUrl)) {
+      if (!rawUrl.startsWith('/') || isExternalOrSpecialUrl(rawUrl, normBase)) {
         return fullMatch;
       }
       const relativeUrl = `.${rawUrl}`;
@@ -64,7 +75,11 @@ export function transformEntryHtml(
   originalHtml: string,
   options: HtmlTransformOptions = {},
 ): string {
-  let html = rewriteRootRelativeHtmlAttributes(originalHtml);
+  const basePath = normalizeBasePath(options.basePath ?? getAppBasePath());
+  const vendorPrefix = withBasePath('vendor/', basePath);
+  const tailwindVendorUrl = withBasePath('vendor/tailwindcss-browser.js', basePath);
+
+  let html = rewriteRootRelativeHtmlAttributes(originalHtml, basePath);
 
   // Strip or fix <base href="/"> tags so relative URLs stay scoped inside /__game__/<id>/
   html = html.replace(/<base\b[^>]*href=["'][^"']*["'][^>]*>/gi, '');
@@ -75,7 +90,7 @@ export function transformEntryHtml(
   // Replace online Tailwind CDN with our bundled offline Tailwind browser runtime
   html = html.replace(
     /<script\b[^>]*src=["']https?:\/\/cdn\.tailwindcss\.com[^"']*["'][^>]*>\s*<\/script>/gi,
-    '<script src="/vendor/tailwindcss-browser.js"></script>',
+    `<script src="${tailwindVendorUrl}"></script>`,
   );
 
   // If source-build compiled scripts are replacing original entry module/TSX scripts:
@@ -83,7 +98,13 @@ export function transformEntryHtml(
     html = html.replace(
       /<script\b([^>]*)src=["']([^"']+\.(?:tsx?|jsx|mts|mjs|js))["'][^>]*>\s*<\/script>/gi,
       (tag, attrs: string, src: string) => {
-        if (/^(?:https?:)?\/\//i.test(src) || src.startsWith('/vendor/')) return tag;
+        if (
+          /^(?:https?:)?\/\//i.test(src) ||
+          src.startsWith('/vendor/') ||
+          src.startsWith(vendorPrefix)
+        ) {
+          return tag;
+        }
         const isModule = /\btype\s*=\s*(?:"module"|'module'|module)\b/i.test(attrs);
         const isSourceTs = /\.(?:tsx?|jsx|mts)$/i.test(src);
         if (isModule || isSourceTs) {
@@ -149,8 +170,8 @@ export function transformEntryHtml(
   // Inject offline Tailwind v4 browser runtime + CSS if project uses Tailwind
   const headAdditions: string[] = [];
   if (options.useTailwindBrowser) {
-    if (!html.includes('/vendor/tailwindcss-browser.js')) {
-      headAdditions.push('<script src="/vendor/tailwindcss-browser.js"></script>');
+    if (!html.includes(tailwindVendorUrl) && !html.includes('/vendor/tailwindcss-browser.js')) {
+      headAdditions.push(`<script src="${tailwindVendorUrl}"></script>`);
     }
     headAdditions.push(
       `<style type="text/tailwindcss">\n${options.tailwindInlineCss ?? ''}\n</style>`,

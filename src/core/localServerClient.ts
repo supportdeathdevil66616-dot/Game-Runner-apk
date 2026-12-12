@@ -1,4 +1,5 @@
 import { Capacitor } from '@capacitor/core';
+import { withBasePath } from './basePath';
 
 export async function ensureLocalGameServerReady(): Promise<void> {
   const isNative = Capacitor.isNativePlatform();
@@ -25,9 +26,10 @@ export async function ensureLocalGameServerReady(): Promise<void> {
   }
 
   // Verify local server responds with real JSON (not Capacitor SPA index.html fallback)
+  const pingUrl = withBasePath('__game__/ping');
   for (let attempt = 0; attempt < 5; attempt++) {
     try {
-      const res = await fetch('/__game__/ping', { cache: 'no-store' });
+      const res = await fetch(pingUrl, { cache: 'no-store' });
       const contentType = res.headers.get('content-type') ?? '';
       if (res.ok && contentType.includes('application/json')) {
         const data = (await res.json()) as { ok?: boolean };
@@ -46,5 +48,5 @@ export async function ensureLocalGameServerReady(): Promise<void> {
 
 export function getGameLaunchUrl(gameId: string, entryPath = 'index.html'): string {
   const cleanEntry = entryPath.replace(/^\/+/, '');
-  return `/__game__/${encodeURIComponent(gameId)}/${cleanEntry}`;
+  return withBasePath(`__game__/${encodeURIComponent(gameId)}/${cleanEntry}`);
 }
