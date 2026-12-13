@@ -394,6 +394,295 @@ export async function prepareGameProject(
     }
   }
 
+  const compiledWorkers = new Map<string, string>();
+  const workerFormats = new Map<string, 'iife' | 'esm'>();
+  const vendorTextCache = new Map<string, string>();
+
+  async function loadVendorText(vendorUrlPath: string): Promise<string> {
+    const cached = vendorTextCache.get(vendorUrlPath);
+    if (cached !== undefined) return cached;
+    const absUrl = new URL(vendorUrlPath, window.location.origin).href;
+    const res = await fetch(absUrl);
+    if (!res.ok) {
+      throw new Error(`Falha ao carregar biblioteca local "${vendorUrlPath}" (HTTP ${res.status}).`);
+    }
+    const text = await res.text();
+    vendorTextCache.set(vendorUrlPath, text);
+    return text;
+  }
+
+  async function rewriteWorkerAndAssetUrls(
+    sourceText: string,
+    importerPath: string,
+  ): Promise<string> {
+    let rewritten = sourceText;
+
+    // 1. Rewrite Vite `new URL('./worker.ts', import.meta.url)` and static asset URLs
+    const urlMetaRegex = /new\s+URL\s*\(\s*(['"`])([^'"`\n]+)\1\s*,\s*import\.meta\.url\s*,?\s*\)/g;
+    const urlMatches = [...rewritten.matchAll(urlMetaRegex)];
+    if (urlMatches.length > 0) {
+      const replacements = new Map<string, string>();
+      for (const m of urlMatches) {
+        const fullExpr = m[0];
+        const rawSpec = m[2];
+        if (replacements.has(fullExpr)) continue;
+        if (/^(?:https?:)?\/\//i.test(rawSpec) || rawSpec.startsWith('data:') || rawSpec.startsWith('blob:')) {
+          continue;
+        }
+        let resolved = resolveVirtualFile(rawFiles, rawSpec, importerPath, analysis.aliases);
+        if (!resolved && rawSpec.startsWith('/')) {
+          const pubCandidate = normalizeArchivePath(`public/${rawSpec}`);
+          if (rawFiles.has(pubCandidate)) {
+            const cleanRel = normalizeArchivePath(rawSpec);
+            output.set(cleanRel, rawFiles.get(pubCandidate)!);
+            resolved = cleanRel;
+          }
+        }
+        if (!resolved) continue;
+
+        if (/\.(?:tsx?|jsx|mts|mjs|js)$/i.test(resolved)) {
+          const workerFileName = await compileWorkerFile(resolved);
+          replacements.set(fullExpr, `new URL("./${workerFileName}", import.meta.url)`);
+        } else {
+          const bytes = rawFiles.get(resolved);
+          if (bytes) output.set(resolved, bytes);
+          replacements.set(fullExpr, `new URL("./${resolved}", import.meta.url)`);
+        }
+      }
+      for (const [orig, next] of replacements.entries()) {
+        rewritten = rewritten.split(orig).join(next);
+      }
+    }
+
+    // 2. Rewrite direct `new Worker('./chunkWorker.ts', ...)` / `new SharedWorker(...)` string literals
+    const directWorkerRegex = /new\s+(Shared)?Worker\s*\(\s*(['"])([^'"\n]+)\2/g;
+    const directMatches = [...rewritten.matchAll(directWorkerRegex)];
+    if (directMatches.length > 0) {
+      const directReplacements = new Map<string, string>();
+      for (const m of directMatches) {
+        const fullPrefix = m[0];
+        const isShared = m[1] ?? '';
+        const rawSpec = m[3];
+        if (directReplacements.has(fullPrefix)) continue;
+        if (/^(?:https?:)?\/\//i.test(rawSpec) || rawSpec.startsWith('data:') || rawSpec.startsWith('blob:')) {
+          continue;
+        }
+        let resolved = resolveVirtualFile(rawFiles, rawSpec, importerPath, analysis.aliases);
+        if (!resolved && rawSpec.startsWith('/')) {
+          const pubCandidate = normalizeArchivePath(`public/${rawSpec}`);
+          if (rawFiles.has(pubCandidate)) {
+            resolved = pubCandidate;
+          }
+        }
+        if (resolved && /\.(?:tsx?|jsx|mts|mjs|js)$/i.test(resolved)) {
+          const workerFileName = await compileWorkerFile(resolved);
+          directReplacements.set(
+            fullPrefix,
+            `new ${isShared}Worker(new URL("./${workerFileName}", import.meta.url).href`,
+          );
+        }
+      }
+      for (const [orig, next] of directReplacements.entries()) {
+        rewritten = rewritten.split(orig).join(next);
+      }
+    }
+
+    return rewritten;
+  }
+
+  async function compileWorkerFile(workerEntryPath: string): Promise<string> {
+    const existing = compiledWorkers.get(workerEntryPath);
+    if (existing) return existing;
+
+    const workerName = `worker_${hashUrlToFilename(workerEntryPath).replace(/\.mjs$/, '.js')}`;
+    compiledWorkers.set(workerEntryPath, workerName);
+
+    const workerPlugin: esbuild.Plugin = {
+      name: 'game-runner-worker-fs',
+      setup(workerBuild) {
+        workerBuild.onResolve({ filter: /.*/ }, async (wArgs) => {
+          const spec = wArgs.path;
+          if (/^https?:\/\//i.test(spec)) {
+            return { path: spec, external: true };
+          }
+          if (wArgs.kind === 'entry-point') {
+            const cleanEntry = normalizeArchivePath(spec);
+            if (rawFiles.has(cleanEntry)) {
+              return { path: cleanEntry, namespace: 'w-fs' };
+            }
+          }
+
+          if (wArgs.namespace === 'w-vendor') {
+            if (spec.startsWith('./') || spec.startsWith('../')) {
+              const baseUrl = new URL(wArgs.importer, 'https://local.invalid').pathname;
+              const resolvedVendor = new URL(spec, `https://local.invalid${baseUrl}`).pathname;
+              return { path: resolvedVendor, namespace: 'w-vendor' };
+            }
+          }
+
+          if (wArgs.namespace === 'w-cache') {
+            if (isOfflineVendorPackage(spec)) {
+              return { path: OFFLINE_IMPORT_MAP[spec], namespace: 'w-vendor' };
+            }
+            if (spec.startsWith('./') || spec.startsWith('../')) {
+              const resolvedCache = normalizeArchivePath(
+                `${wArgs.importer.includes('/') ? wArgs.importer.slice(0, wArgs.importer.lastIndexOf('/')) : ''}/${spec}`,
+              );
+              return { path: resolvedCache, namespace: 'w-cache' };
+            }
+          }
+
+          const queryIdx = spec.indexOf('?');
+          const querySuffix = queryIdx >= 0 ? spec.slice(queryIdx + 1) : '';
+          const isRawImport = /(?:^|&)raw(?:=|&|$)/.test(querySuffix);
+          const isUrlImport = /(?:^|&)url(?:=|&|$)/.test(querySuffix);
+          const isWorkerImport = /(?:^|&)worker(?:=|&|$)/.test(querySuffix);
+
+          if (spec.startsWith('.') || spec.startsWith('/') || spec.startsWith('@/')) {
+            const resolved = resolveVirtualFile(
+              rawFiles,
+              spec,
+              wArgs.importer || workerEntryPath,
+              analysis.aliases,
+            );
+            if (resolved) {
+              if (isWorkerImport) return { path: `${resolved}?${querySuffix}`, namespace: 'w-worker' };
+              if (isRawImport) return { path: resolved, namespace: 'w-raw' };
+              if (isUrlImport || isStaticAssetPath(resolved)) return { path: resolved, namespace: 'w-asset' };
+              return { path: resolved, namespace: 'w-fs' };
+            }
+            if (spec.startsWith('/')) {
+              const cleanSpec = spec.split('?')[0];
+              const pubCandidate = normalizeArchivePath(`public/${cleanSpec}`);
+              if (rawFiles.has(pubCandidate)) {
+                return { path: cleanSpec.slice(1), namespace: 'w-asset' };
+              }
+            }
+            throw new Error(`Arquivo de worker não encontrado: "${spec}"`);
+          }
+
+          // Bundle offline vendor libs directly into the self-contained worker (Workers don't use <importmap>)
+          if (isOfflineVendorPackage(spec)) {
+            return { path: OFFLINE_IMPORT_MAP[spec], namespace: 'w-vendor' };
+          }
+
+          const inZip = resolveNodeModulesInZip(rawFiles, spec);
+          if (inZip) {
+            return { path: inZip, namespace: 'w-fs' };
+          }
+
+          const localCached = await fetchExternalPackageToCache(
+            spec,
+            output,
+            dynamicImportMap,
+            urlToCachedFile,
+            analysis.dependencyVersions,
+          );
+          return { path: localCached.replace(/^\.\//, ''), namespace: 'w-cache' };
+        });
+
+        workerBuild.onLoad({ filter: /.*/, namespace: 'w-vendor' }, async (wArgs) => {
+          const text = await loadVendorText(wArgs.path);
+          return { contents: text, loader: 'js' };
+        });
+
+        workerBuild.onLoad({ filter: /.*/, namespace: 'w-cache' }, (wArgs) => {
+          const bytes = output.get(wArgs.path);
+          if (!bytes) {
+            throw new Error(`Pacote em cache ausente no worker: ${wArgs.path}`);
+          }
+          return { contents: decoder.decode(bytes), loader: 'js' };
+        });
+
+        workerBuild.onLoad({ filter: /.*/, namespace: 'w-raw' }, (wArgs) => {
+          const bytes = rawFiles.get(wArgs.path);
+          if (!bytes) throw new Error(`Arquivo ausente no worker: ${wArgs.path}`);
+          return { contents: `export default ${JSON.stringify(decoder.decode(bytes))};`, loader: 'js' };
+        });
+
+        workerBuild.onLoad({ filter: /.*/, namespace: 'w-asset' }, (wArgs) => {
+          const cleanAsset = normalizeArchivePath(wArgs.path);
+          const bytes = rawFiles.get(cleanAsset) ?? rawFiles.get(`public/${cleanAsset}`);
+          if (bytes) output.set(cleanAsset, bytes);
+          return { contents: `export default "./${cleanAsset}";`, loader: 'js' };
+        });
+
+        workerBuild.onLoad({ filter: /.*/, namespace: 'w-worker' }, async (wArgs) => {
+          const [pathOnly, q = ''] = wArgs.path.split('?');
+          const nestedName = await compileWorkerFile(pathOnly);
+          if (/(?:^|&)url(?:=|&|$)/.test(q)) {
+            return { contents: `export default new URL("./${nestedName}", self.location.href).href;`, loader: 'js' };
+          }
+          const isEsm = workerFormats.get(nestedName) === 'esm';
+          const workerOptsExpr = isEsm ? 'Object.assign({ type: "module" }, opts || {})' : 'opts';
+          return {
+            contents: `const _u = new URL("./${nestedName}", self.location.href).href;\nexport default class ViteWorker extends Worker { constructor(opts) { super(_u, ${workerOptsExpr}); } }\n`,
+            loader: 'js',
+          };
+        });
+
+        workerBuild.onLoad({ filter: /.*/, namespace: 'w-fs' }, async (wArgs) => {
+          const bytes = rawFiles.get(wArgs.path);
+          if (!bytes) {
+            throw new Error(`Arquivo ausente no worker: ${wArgs.path}`);
+          }
+          let text = decoder.decode(bytes);
+          if (/\.(?:tsx?|jsx|mts|mjs|js)$/i.test(wArgs.path)) {
+            text = await rewriteWorkerAndAssetUrls(text, wArgs.path);
+          }
+          return {
+            contents: text,
+            loader: getEsbuildLoader(wArgs.path),
+          };
+        });
+      },
+    };
+
+    const commonWorkerBuildOpts: esbuild.BuildOptions = {
+      entryPoints: [workerEntryPath],
+      bundle: true,
+      write: false,
+      platform: 'browser',
+      target: ['es2020'],
+      minifyWhitespace: true,
+      minifySyntax: true,
+      minifyIdentifiers: false,
+      plugins: [workerPlugin],
+      banner: {
+        js: 'var global = globalThis; var process = globalThis.process || { env: { NODE_ENV: "production" } };',
+      },
+      define: {
+        'process.env.NODE_ENV': '"production"',
+        'import.meta.env.DEV': 'false',
+        'import.meta.env.PROD': 'true',
+        'import.meta.env.MODE': '"production"',
+        'import.meta.env.BASE_URL': '"./"',
+        'import.meta.url': 'self.location.href',
+        global: 'globalThis',
+      },
+    };
+
+    let workerResult: esbuild.BuildResult;
+    let builtFormat: 'iife' | 'esm' = 'iife';
+    try {
+      workerResult = await esbuild.build({
+        ...commonWorkerBuildOpts,
+        format: 'iife',
+      });
+    } catch {
+      builtFormat = 'esm';
+      workerResult = await esbuild.build({
+        ...commonWorkerBuildOpts,
+        format: 'esm',
+      });
+    }
+
+    const workerCode = workerResult.outputFiles?.[0]?.contents ?? new Uint8Array();
+    output.set(workerName, workerCode);
+    workerFormats.set(workerName, builtFormat);
+    return workerName;
+  }
+
   const virtualPlugin: esbuild.Plugin = {
     name: 'game-runner-virtual-fs',
     setup(build) {
@@ -430,7 +719,7 @@ export async function prepareGameProject(
           );
           if (resolved) {
             if (isWorkerImport) {
-              return { path: resolved, namespace: 'zip-worker' };
+              return { path: `${resolved}?${querySuffix}`, namespace: 'zip-worker' };
             }
             if (isRawImport) {
               return { path: resolved, namespace: 'zip-raw' };
@@ -475,81 +764,18 @@ export async function prepareGameProject(
       });
 
       build.onLoad({ filter: /.*/, namespace: 'zip-worker' }, async (args) => {
-        const workerPlugin: esbuild.Plugin = {
-          name: 'game-runner-worker-fs',
-          setup(workerBuild) {
-            workerBuild.onResolve({ filter: /.*/ }, async (wArgs) => {
-              const spec = wArgs.path;
-              if (/^https?:\/\//i.test(spec)) {
-                return { path: spec, external: true };
-              }
-              if (wArgs.kind === 'entry-point') {
-                const cleanEntry = normalizeArchivePath(spec);
-                if (rawFiles.has(cleanEntry)) {
-                  return { path: cleanEntry, namespace: 'w-fs' };
-                }
-              }
-              if (spec.startsWith('.') || spec.startsWith('/') || spec.startsWith('@/')) {
-                const resolved = resolveVirtualFile(
-                  rawFiles,
-                  spec,
-                  wArgs.importer || args.path,
-                  analysis.aliases,
-                );
-                if (resolved) {
-                  return { path: resolved, namespace: 'w-fs' };
-                }
-                throw new Error(`Arquivo de worker não encontrado: "${spec}"`);
-              }
-              if (isOfflineVendorPackage(spec)) {
-                return { path: OFFLINE_IMPORT_MAP[spec], external: true };
-              }
-              const inZip = resolveNodeModulesInZip(rawFiles, spec);
-              if (inZip) {
-                return { path: inZip, namespace: 'w-fs' };
-              }
-              const localCached = await fetchExternalPackageToCache(
-                spec,
-                output,
-                dynamicImportMap,
-                urlToCachedFile,
-                analysis.dependencyVersions,
-              );
-              return { path: localCached, external: true };
-            });
-
-            workerBuild.onLoad({ filter: /.*/, namespace: 'w-fs' }, (wArgs) => {
-              const bytes = rawFiles.get(wArgs.path);
-              if (!bytes) {
-                throw new Error(`Arquivo ausente no worker: ${wArgs.path}`);
-              }
-              return {
-                contents: decoder.decode(bytes),
-                loader: getEsbuildLoader(wArgs.path),
-              };
-            });
-          },
-        };
-
-        const workerResult = await esbuild.build({
-          entryPoints: [args.path],
-          bundle: true,
-          write: false,
-          format: 'esm',
-          platform: 'browser',
-          target: ['es2020'],
-          minifyWhitespace: true,
-          minifySyntax: true,
-          minifyIdentifiers: false,
-          plugins: [workerPlugin],
-        });
-
-        const workerCode = workerResult.outputFiles?.[0]?.contents ?? new Uint8Array();
-        const workerName = `worker_${hashUrlToFilename(args.path).replace(/\.mjs$/, '.js')}`;
-        output.set(workerName, workerCode);
-
+        const [workerEntryPath, querySuffix = ''] = args.path.split('?');
+        const workerName = await compileWorkerFile(workerEntryPath);
+        if (/(?:^|&)url(?:=|&|$)/.test(querySuffix)) {
+          return {
+            contents: `export default new URL("./${workerName}", import.meta.url).href;\n`,
+            loader: 'js',
+          };
+        }
+        const isEsm = workerFormats.get(workerName) === 'esm';
+        const workerOptsExpr = isEsm ? 'Object.assign({ type: "module" }, opts || {})' : 'opts';
         return {
-          contents: `const _u = new URL("./${workerName}", import.meta.url).href;\nexport default class ViteWorker extends Worker { constructor(opts) { super(_u, Object.assign({ type: "module" }, opts || {})); } }\n`,
+          contents: `const _u = new URL("./${workerName}", import.meta.url).href;\nexport default class ViteWorker extends Worker { constructor(opts) { super(_u, ${workerOptsExpr}); } }\n`,
           loader: 'js',
         };
       });
@@ -577,12 +803,12 @@ export async function prepareGameProject(
         };
       });
 
-      build.onLoad({ filter: /.*/, namespace: 'zip-fs' }, (args) => {
+      build.onLoad({ filter: /.*/, namespace: 'zip-fs' }, async (args) => {
         const bytes = rawFiles.get(args.path);
         if (!bytes) {
           throw new Error(`Arquivo ausente no projeto: ${args.path}`);
         }
-        const text = decoder.decode(bytes);
+        let text = decoder.decode(bytes);
         if (args.path.toLowerCase().endsWith('.css')) {
           const tw = processTailwindCssContent(text);
           if (tw.usesTailwind) {
@@ -593,6 +819,9 @@ export async function prepareGameProject(
               loader: 'css',
             };
           }
+        }
+        if (/\.(?:tsx?|jsx|mts|mjs|js)$/i.test(args.path)) {
+          text = await rewriteWorkerAndAssetUrls(text, args.path);
         }
         return {
           contents: text,
